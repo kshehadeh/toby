@@ -53,7 +53,7 @@ final class FeedStore {
 
 	var hasVisibleItems: Bool { !groupedItems.isEmpty }
 
-	/// Soft (server-cached) or forced refresh; concurrent soft calls coalesce.
+	/// Soft (current ranking) or forced refresh; concurrent soft calls coalesce.
 	func update(force: Bool) async {
 		if let inFlight, !force {
 			await inFlight.value
@@ -68,7 +68,8 @@ final class FeedStore {
 
 	private func performUpdate(force: Bool, session: Int) async {
 		guard self.session == session else { return }
-		isLoading = true
+		// Background updates swap in quietly.
+		if force || content == nil { isLoading = true }
 		defer { if self.session == session { isLoading = false } }
 		do {
 			let next = try await fetch(force)

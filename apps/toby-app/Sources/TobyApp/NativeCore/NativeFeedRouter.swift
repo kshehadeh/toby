@@ -26,6 +26,11 @@ struct NativeFeedRouter: Sendable {
 	func setInstruction(_ id: String, enabled: Bool) async throws -> Data { try await run { try await feed.setInstruction(id, enabled: enabled) } }
 	func removeInstruction(_ id: String) async throws -> Data { try await run { try await feed.removeInstruction(id) } }
 
+	/// Tell open windows The Feed changed in the background.
+	@Sendable static func announceUpdate() {
+		Task { @MainActor in NotificationCenter.default.post(name: .feedDidUpdate, object: nil) }
+	}
+
 	/// Post a "now" Feed item as a local notification.
 	@Sendable static func notify(_ item: JSONValue) async {
 		let content = UNMutableNotificationContent()

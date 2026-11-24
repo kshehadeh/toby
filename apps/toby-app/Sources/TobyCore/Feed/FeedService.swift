@@ -12,6 +12,8 @@ public protocol FeedSource: Sendable {
 	var launchURL: String? { get }
 	/// Standard item actions this source runs (`email.archiveItem`, `tasks.completeItem`, …).
 	var itemActions: Set<String> { get }
+	/// How often to check a source that can't announce its own changes.
+	var pollInterval: Duration? { get }
 	/// Summary in the dashboard shape (`{items: [{id, title, …}]}`).
 	func summary(limit: Int) async throws -> JSONValue
 	/// Run a standard item action; returns a user-facing message.
@@ -20,6 +22,7 @@ public protocol FeedSource: Sendable {
 
 public extension FeedSource {
 	var accountScope: String? { nil }
+	var pollInterval: Duration? { nil }
 }
 
 public struct CalendarFeedSource: FeedSource {
@@ -54,7 +57,6 @@ public struct RemindersFeedSource: FeedSource {
 public actor FeedService {
 	public static let rankingVersion = "rank-v9"
 	static let maxItems = 12
-	static let rerankMaxAge: TimeInterval = 15 * 60
 	static let recentTTL: TimeInterval = 86400
 	static let fallbackAge: TimeInterval = 2 * 3600
 
@@ -74,6 +76,24 @@ public actor FeedService {
 	let rank: (@Sendable (_ system: String, _ user: String) async throws -> JSONValue)?
 	let compileRule: (@Sendable (_ text: String, _ candidates: [FeedCandidate]) async -> JSONValue)?
 	var lastGood: [String: (at: Date, candidates: [FeedCandidate])] = [:]
+	/// Sources whose last fetch failed; the next refresh tries them again.
+	var failedSources: Set<String> = []
+	/// Collections in progress. Overlapping ones fetch every source.
+	var activeCollections = 0
+	/// Source data behind the last refresh, to tell real changes from no-ops.
+	var lastFingerprint: Set<FeedCandidate>?
+	/// The source data or the clock changed and the ranking doesn't reflect it yet.
+	var needsRank = true
+	var lastVisibleIDs: [String]?
+	/// Changed categories waiting for the next background refresh.
+	var pendingCategories: Set<String> = []
+	/// A moment passed that changes how items rank (a meeting is near, a new day).
+	var clockPending = false
+	/// Home was opened with changes waiting, so don't hold them for active hours.
+	var homeOpened = false
+	let wakes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+	var deadlineTask: Task<Void, Never>?
+	let onUpdate: @Sendable () -> Void
 	var inFlight: [String: Task<JSONValue, Error>] = [:]
 
 	public init(
@@ -87,7 +107,9 @@ public actor FeedService {
 		modelID: @escaping @Sendable () -> String = { ModelDefaults.structured },
 		rank: (@Sendable (String, String) async throws -> JSONValue)? = nil,
 		compileRule: (@Sendable (String, [FeedCandidate]) async -> JSONValue)? = nil,
+		onUpdate: @escaping @Sendable () -> Void = {},
 	) throws {
+		self.onUpdate = onUpdate
 		self.compileRule = compileRule
 		self.sources = sources
 		self.todos = todos
@@ -133,30 +155,44 @@ public actor FeedService {
 
 	// MARK: Collect
 
-	func collect(now: Date) async -> (candidates: [FeedCandidate], sources: [JSONValue]) {
+	/// Fetch the `refreshing` categories (nil for all). Other sources reuse their
+	/// last good result, unless they have none or their last fetch failed.
+	func collect(now: Date, refreshing: Set<String>? = nil, generation: Int? = nil) async -> (candidates: [FeedCandidate], sources: [JSONValue]) {
 		var candidates: [FeedCandidate] = []
 		var sourceList: [JSONValue] = []
 		let scopes = sources.map(\.accountScope)
+		let keys = zip(sources, scopes).map { "\($0.category):\($0.providerName):\($1 ?? "")" }
+		let cached = keys.indices.map { index -> [FeedCandidate]? in
+			guard let refreshing, !refreshing.contains(sources[index].category), !failedSources.contains(keys[index]) else { return nil }
+			return lastGood[keys[index]]?.candidates
+		}
 		await withTaskGroup(of: (Int, Result<JSONValue, Error>).self) { group in
-			for (index, source) in sources.enumerated() {
+			for (index, source) in sources.enumerated() where cached[index] == nil {
 				group.addTask {
 					do { return (index, .success(try await source.summary(limit: source.category == "news" ? 12 : 30))) } catch { return (index, .failure(error)) }
 				}
 			}
-			var results = [(Int, Result<JSONValue, Error>)]()
-			for await result in group { results.append(result) }
-			for (index, result) in results.sorted(by: { $0.0 < $1.0 }) {
-				let source = sources[index]
+			var results: [Int: Result<JSONValue, Error>] = [:]
+			for await (index, result) in group { results[index] = result }
+			// A newer collection owns the cache once it starts.
+			let current = generation.map { $0 == collectionGeneration } ?? true
+			for (index, source) in sources.enumerated() {
 				guard source.accountScope == scopes[index] else { continue }
-				let key = "\(source.category):\(source.providerName):\(scopes[index] ?? "")"
-				switch result {
+				let key = keys[index]
+				switch results[index] {
+				case nil:
+					candidates += cached[index] ?? []
 				case let .success(summary):
 					let fresh = (summary["items"]?.arrayValue ?? []).map {
 						FeedCandidate(category: source.category, providerName: source.providerName, providerDisplayName: source.providerDisplayName, item: $0, providerActions: source.itemActions)
 					}
-					lastGood[key] = (now, fresh)
+					if current {
+						lastGood[key] = (now, fresh)
+						failedSources.remove(key)
+					}
 					candidates += fresh
 				case .failure:
+					if current { failedSources.insert(key) }
 					if let last = lastGood[key], now.timeIntervalSince(last.at) <= Self.fallbackAge { candidates += last.candidates }
 				}
 				var entry: [String: JSONValue] = ["providerName": .string(source.providerName), "providerDisplayName": .string(source.providerDisplayName)]
@@ -378,12 +414,14 @@ public actor FeedService {
 		let state = try loadState(now: now)
 		let hidden = hiddenIDs(state, now: now)
 		let filters = FeedRules.active(state["instructions"]?.arrayValue ?? [])
+		let startedBefore = now.addingTimeInterval(-FeedPrefilter.calendarGrace)
 		guard case var .object(object) = content else { return content }
 		responseGeneration += 1
 		object["generation"] = .number(Double(responseGeneration))
 		object["items"] = .array((content["items"]?.arrayValue ?? []).filter { item in
 			guard let id = item["id"]?.stringValue, !hidden.contains(id) else { return false }
 			let source = item["source"]
+			if source?["category"] == "calendar", let start = item["timestamp"]?.stringValue.flatMap(TodoRecurrence.parseISO), start < startedBefore { return false }
 			if let currentCandidates, !currentCandidates.contains(id) { return false }
 			if FeedDatabase.covered(source?["identity"], card: source?["cardId"]?.stringValue, state: state, now: now) { return false }
 			return !filters.contains { FeedRules.matches($0, category: source?["category"]?.stringValue ?? "", providerName: source?["providerName"]?.stringValue ?? "", providerDisplayName: source?["providerDisplayName"]?.stringValue, subtitle: item["subtitle"]?.stringValue, task: nil) }
@@ -392,20 +430,34 @@ public actor FeedService {
 	}
 
 	/// The Feed (`GET /api/dashboard/feed`). `force` re-collects and re-ranks.
-	public func content(force: Bool = false, awaitRerank: Bool = false) async throws -> JSONValue {
-		let now = clock()
-		return try visible(await build(force: force, awaitRerank: awaitRerank, now: now))
+	/// Otherwise this returns the current ranking; only the first load of a
+	/// session collects, since background refreshes follow source changes.
+	public func content(force: Bool = false) async throws -> JSONValue {
+		if !force, currentCandidates != nil, let content = try persisted()?["content"], content["status"] == "ok" {
+			if !pendingCategories.isEmpty, !homeOpened {
+				homeOpened = true
+				wakes.continuation.yield()
+			}
+			return try visible(content)
+		}
+		return try visible(await build(force: force, awaitRerank: force, now: clock()))
 	}
 
-	func build(force: Bool, awaitRerank: Bool, now: Date) async throws -> JSONValue {
+	func build(force: Bool, awaitRerank: Bool, now: Date, refreshing: Set<String>? = nil, clockChanged: Bool = false) async throws -> JSONValue {
 		let persona = personas.defaultPersona()
 		let model = modelID()
 		collectionGeneration += 1
 		let generation = collectionGeneration
+		let overlapping = activeCollections > 0
+		activeCollections += 1
+		defer { activeCollections -= 1 }
 		await reconcilePendingActions()
-		let collection = await collect(now: now)
+		let collection = await collect(now: now, refreshing: overlapping ? nil : refreshing, generation: generation)
 		try await compilePendingRules(candidates: collection.candidates, now: now)
 		guard generation == collectionGeneration else { return try persisted()?["content"] ?? ["status": "ok", "items": [], "generatedAt": .string(TodoRecurrence.isoString(now))] }
+		let fingerprint = Self.fingerprint(collection.candidates)
+		if fingerprint != lastFingerprint || clockChanged { needsRank = true }
+		lastFingerprint = fingerprint
 		let collected = try storage.reconcile(collection.candidates)
 		let state = try loadState(now: now)
 		let hidden = hiddenIDs(state, now: now)
@@ -419,16 +471,16 @@ public actor FeedService {
 			"model": ["provider": "openrouter", "model": .string(model)], "sources": .array(collection.sources),
 		]
 		if collection.sources.isEmpty { return .object(base.merging(["status": "noSources", "items": []]) { a, _ in a }) }
-		if candidates.isEmpty { latestSignature = nil; return .object(base.merging(["status": "ok", "items": []]) { a, _ in a }) }
+		if candidates.isEmpty { latestSignature = nil; needsRank = false; return .object(base.merging(["status": "ok", "items": []]) { a, _ in a }) }
 		let personalSignature = String(FeedText.sha(JSONValue.object([
 			"instructions": .array(personal.instructions.map(JSONValue.string)), "memories": .array(personal.memories.map(JSONValue.string)),
 			"notRelevant": .array(personal.notRelevant.map(JSONValue.string)),
 		]).jsonString()).prefix(16))
-		let signature = FeedPrefilter.signature(candidates, extra: [Self.rankingVersion, "openrouter", model, persona.name, personalSignature])
+		let signature = FeedPrefilter.signature(candidates, extra: [Self.rankingVersion, "openrouter", model, persona.name, personalSignature, FeedText.localDateKey(now)])
 		latestSignature = signature
 		if !force, let previous = try persisted(), previous["content"] != nil {
-			let fresh = previous["rankedAt"]?.stringValue.flatMap(TodoRecurrence.parseISO).map { now.timeIntervalSince($0) < Self.rerankMaxAge } ?? false
-			if previous["signature"]?.stringValue == signature, fresh { return previous["content"]! }
+			if previous["signature"]?.stringValue == signature { needsRank = false }
+			if !needsRank { return previous["content"]! }
 			if previous["content"]?["status"] == "ok", !awaitRerank {
 				_ = rerank(signature: signature, candidates: candidates, persona: persona, personal: personal, base: base, model: model)
 				return previous["content"]!
@@ -470,6 +522,8 @@ public actor FeedService {
 				return try self.persisted()?["content"] ?? .object(base.merging(["items": [], "status": "ok"]) { _, new in new })
 			}
 			try self.persist(signature: signature, content: .object(content), now: clock())
+			self.needsRank = false
+			self.onUpdate()
 			return .object(content)
 		}
 		inFlight[signature] = task
@@ -639,7 +693,13 @@ public actor FeedService {
 		}
 		var response: [String: JSONValue] = ["ok": true, "message": .string(message)]
 		if let todoID { response["todoId"] = .string(todoID) }
-		if let content = try persisted()?["content"] { response["content"] = try visible(content) }
+		if let content = try persisted()?["content"] {
+			let remaining = try visible(content)
+			response["content"] = remaining
+			// Acting on the last card makes room for lower-ranked candidates.
+			if remaining["items"]?.arrayValue?.isEmpty == true { rerankSoon() }
+		}
+		if kind == "local" { scheduleDeadline() }
 		return .object(response)
 	}
 
@@ -674,7 +734,7 @@ public actor FeedService {
 				"id": .string(UUID().uuidString.lowercased()), "text": .string(text), "createdAt": .string(TodoRecurrence.isoString(Date())), "enabled": true,
 			]])
 		}
-		Task { try? await self.compilePendingRules(candidates: await self.collect(now: Date()).candidates, now: Date()) }
+		Task { try? await self.compilePendingRules(candidates: await self.collect(now: Date(), refreshing: []).candidates, now: Date()) }
 		return instructionsBody(state)
 	}
 
@@ -696,27 +756,9 @@ public actor FeedService {
 		})
 	}
 
-	// MARK: Scheduler
+	// MARK: Notifications
 
-	/// Re-rank every `interval` during active hours (7–22); notify new "now" items once.
-	public func runScheduler(interval: Duration = .seconds(15 * 60), notify: @escaping @Sendable (JSONValue) async -> Void) async {
-		while !Task.isCancelled {
-			let hour = Calendar.current.component(.hour, from: Date())
-			var fetched: JSONValue?
-			if (7 ..< 22).contains(hour) {
-				do { fetched = try await content(force: false, awaitRerank: true) } catch {
-					TobyLog.shared.warn("feed", "feed_refresh_failed", ["error": .string((error as? LocalizedError)?.errorDescription ?? "\(error)")])
-				}
-			}
-			if let content = fetched {
-				do { try await notifyNewItems(content, notify: notify) }
-				catch { TobyLog.shared.warn("feed", "notification_state_failed", ["error": .string(error.localizedDescription)]) }
-			}
-			try? await Task.sleep(for: interval)
-		}
-	}
-
-	private func notifyNewItems(_ content: JSONValue, notify: @escaping @Sendable (JSONValue) async -> Void) async throws {
+	func notifyNewItems(_ content: JSONValue, notify: @escaping @Sendable (JSONValue) async -> Void) async throws {
 		for item in content["items"]?.arrayValue ?? [] where item["tier"] == "now" {
 			guard let id = item["id"]?.stringValue,
 			      try visible(["items": .array([item])])["items"]?.arrayValue?.isEmpty == false else { continue }

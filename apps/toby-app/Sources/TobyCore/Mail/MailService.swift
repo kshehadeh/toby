@@ -279,7 +279,9 @@ public struct MailService: Sendable {
 				pruned += 1
 			}
 			for message in flags {
-				try db.execute(sql: "UPDATE mail_messages SET flags = ? WHERE uid = ? AND mailbox = ?", arguments: [message.flags.joined(separator: ","), message.uid, mailbox])
+				// Unchanged rows stay untouched so database observers see real changes.
+				let value = message.flags.joined(separator: ",")
+				try db.execute(sql: "UPDATE mail_messages SET flags = ? WHERE uid = ? AND mailbox = ? AND flags IS NOT ?", arguments: [value, message.uid, mailbox, value])
 			}
 			var highest = max(lastUid, maxCached)
 			var added = 0

@@ -247,18 +247,11 @@ struct DashboardView: View {
 		)
 		.allowsHitTesting(!isEditing)
 		.opacity(isEditing ? 0.6 : 1)
-		.task(id: isServerReady) {
+		.onReceive(NotificationCenter.default.publisher(for: .feedDidUpdate)) { _ in
 			guard isServerReady else { return }
-			// Pick up background refreshes while Home is open (soft, cached).
-			while !Task.isCancelled {
-				try? await Task.sleep(for: Self.feedPollInterval)
-				guard !Task.isCancelled else { break }
-				await store.feed.update(force: false)
-			}
+			Task { await store.feed.update(force: false) }
 		}
 	}
-
-	private static let feedPollInterval: Duration = .seconds(5 * 60)
 
 	private func showFeedOutcome(_ outcome: FeedActionOutcome) {
 		switch outcome {

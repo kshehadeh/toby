@@ -60,6 +60,12 @@ frameworks only through the `NativeBridge` protocol (`AppNativeBridge` →
 - The Feed imports legacy dashboard JSON once. Decisions, mail thread membership,
   instructions and ranked cards then live in the native database. Older builds
   read the JSON snapshot from before the upgrade.
+- The Feed has no refresh interval. Sources report changes to
+  `FeedService.sourcesChanged` (`Feed/FeedUpdates.swift`): mail and todos through
+  database observation, calendar and reminders through `EKEventStoreChanged`, and
+  sources that can't push (Slack) through `FeedSource.pollInterval`. It re-ranks
+  only when the fetched data differs, or at a computed deadline (meeting within
+  the hour, midnight, snooze end).
 - Background work runs while the app is running: mail sync, Feed scheduler,
   follow-ups, flow triggers, Slack replies (Socket Mode), todo sync, daily
   data snapshots.

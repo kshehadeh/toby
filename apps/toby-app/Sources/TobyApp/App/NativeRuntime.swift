@@ -1,4 +1,5 @@
 import AppKit
+import EventKit
 import Foundation
 import GRDB
 import TobyAI
@@ -222,8 +223,10 @@ final class NativeRuntime {
 	private var feedRouter: NativeFeedRouter?
 	private var feedStoreIdentity: ObjectIdentifier?
 	private var feedScheduler: Task<Void, Never>?
+	private var feedEventStoreObserver: (any NSObjectProtocol)?
 
-	/// The native Feed (calendar, reminders, todos). Starts the 15-minute scheduler.
+	/// The native Feed (mail, calendar, reminders, Slack, todos). Starts the
+	/// scheduler, which updates The Feed when its sources change.
 	func feed() throws -> NativeFeedRouter {
 		let database = try store()
 		let identity = ObjectIdentifier(database)
@@ -233,12 +236,17 @@ final class NativeRuntime {
 			sources: [MailFeedSource(mail: try mail()), CalendarFeedSource(apple: apple), RemindersFeedSource(apple: apple), SlackFeedSource(slack: slack)],
 			todos: try todos().actions.service, memory: try memories().memory,
 			personas: PersonaService(tobyDirectory: paths.root), ai: ai, tobyDirectory: paths.root,
+			onUpdate: NativeFeedRouter.announceUpdate,
 		)
 		let router = NativeFeedRouter(feed: service)
 		feedRouter = router
 		feedStoreIdentity = identity
 		feedScheduler?.cancel()
 		feedScheduler = Task.detached(priority: .utility) { await service.runScheduler(notify: NativeFeedRouter.notify) }
+		if let feedEventStoreObserver { NotificationCenter.default.removeObserver(feedEventStoreObserver) }
+		feedEventStoreObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: nil) { _ in
+			Task { await service.sourcesChanged(["calendar", "tasks"]) }
+		}
 		return router
 	}
 

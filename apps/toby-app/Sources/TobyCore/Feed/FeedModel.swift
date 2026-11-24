@@ -196,6 +196,8 @@ public enum FeedPrefilter {
 	static let minute: Double = 60
 	static let hour: Double = 3600
 	static let day: Double = 86400
+	/// How long after it starts an event stays in the Feed.
+	static let calendarGrace: Double = 30 * minute
 	static let maxBulkEmails = 4
 	nonisolated(unsafe) static let bulkSender = /(?i)(no-?reply|do-?not-?reply|newsletter|notifications?@|notify@|mailer|marketing|digest|updates?@|news@|info@|hello@|team@|support@)/
 	nonisolated(unsafe) static let holdTitle = /(?i)^\s*(?:\[?(?:hold|tentative|placeholder)\]?(?:\s*[:\-–—].*|\s+.*)?|blocked|block(?:\s*[:\-–—].*)?|busy|focus(?:\s+(?:time|block))?|deep\s+work|heads[\s-]?down(?:\s+time)?|do\s+not\s+(?:book|schedule)|dnb|no\s+meetings|ooo|out\s+of\s+(?:the\s+)?office|lunch|commute|travel(?:\s+time)?|personal|private|(?:take\s+a\s+)?break|gym|workout|\(untitled\)|untitled)\s*$/
@@ -223,7 +225,7 @@ public enum FeedPrefilter {
 		if isCalendarHold(c) { return nil }
 		guard let start = c.timestamp.flatMap(TodoRecurrence.parseISO) else { return (10, []) }
 		let delta = start.timeIntervalSince(now)
-		if delta < -30 * minute || delta > 3 * day { return nil }
+		if delta < -calendarGrace || delta > 3 * day { return nil }
 		let days = dayDiff(FeedText.localDateKey(now), FeedText.localDateKey(start))
 		if c.event?["allDay"] == true { return days == 0 ? (10, ["all-day event today"]) : nil }
 		var signals: [String] = []

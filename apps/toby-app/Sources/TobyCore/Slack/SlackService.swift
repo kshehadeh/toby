@@ -386,6 +386,7 @@ public struct SlackFeedSource: FeedSource {
 	public var providerDisplayName: String { "Slack" }
 	public var launchURL: String? { "slack://open" }
 	public var itemActions: Set<String> { [] }
+	public var pollInterval: Duration? { .seconds(300) }
 
 	public func summary(limit: Int) async throws -> JSONValue {
 		guard slack.isConfigured else { throw SlackError.notConfigured("Slack isn't connected.") }
