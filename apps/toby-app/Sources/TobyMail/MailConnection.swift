@@ -14,6 +14,8 @@ public enum MailError: Error, Equatable, LocalizedError, Sendable {
 	case connection(String)
 	case closed
 	case timeout
+	/// This Mac has no network; says nothing about the server.
+	case offline
 	case protocolError(String)
 	case server(String)
 	case notConfigured(String)
@@ -22,6 +24,7 @@ public enum MailError: Error, Equatable, LocalizedError, Sendable {
 		switch self {
 		case let .connection(message): message
 		case .closed: "The mail server closed the connection."
+		case .offline: "This Mac is offline."
 		case .timeout: "The mail server didn't respond in time."
 		case let .protocolError(message): "Unexpected mail server response: \(message)"
 		case let .server(message): message
@@ -66,6 +69,12 @@ public actor StreamTaskConnection: MailStream {
 		return error.localizedDescription
 	}
 
+	static func failure(_ error: Error, host: String) -> MailError {
+		let nsError = error as NSError
+		let noNetwork = nsError.domain == NSPOSIXErrorDomain && [Int(ENETDOWN), Int(ENETUNREACH)].contains(nsError.code)
+		return noNetwork || (error as? URLError)?.code == .notConnectedToInternet ? .offline : .connection(describe(error, host: host))
+	}
+
 	func fill() async throws {
 		let (data, eof): (Data?, Bool)
 		do {
@@ -73,7 +82,7 @@ public actor StreamTaskConnection: MailStream {
 		} catch let error as URLError where error.code == .timedOut {
 			throw MailError.timeout
 		} catch {
-			throw MailError.connection(Self.describe(error, host: host))
+			throw Self.failure(error, host: host)
 		}
 		if let data, !data.isEmpty { buffer.append(data) } else if eof { throw MailError.closed }
 	}
@@ -100,7 +109,7 @@ public actor StreamTaskConnection: MailStream {
 		do {
 			try await task.write(data, timeout: timeout)
 		} catch {
-			throw MailError.connection(Self.describe(error, host: host))
+			throw Self.failure(error, host: host)
 		}
 	}
 

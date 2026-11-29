@@ -278,8 +278,10 @@ public enum ObservationLedger {
 				""", arguments: [source.id, since, at, at, selfJSON ?? #"{"emails":[],"handles":[]}"#, ingested, selfJSON])
 			}
 		} catch {
-			let message = String(((error as? LocalizedError)?.errorDescription ?? "\(error)").prefix(500))
+			let message = String(SourceFailure.message(error).prefix(500))
 			stats.error = message
+			// Keep what the last real check found.
+			if SourceFailure.isOffline(error) { return stats }
 			try? await writer.write { db in
 				try db.execute(sql: """
 				INSERT INTO observation_cursors (source_id, last_run_at, last_error) VALUES (?, ?, ?)

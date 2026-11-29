@@ -22,6 +22,13 @@ extension FeedService {
 		wakes.continuation.yield()
 	}
 
+	/// The user changed what shapes the ranking (instructions, feedback,
+	/// persona, memories or model). Rank again now, even outside active hours.
+	public func settingsChanged() {
+		homeOpened = true
+		rerankSoon()
+	}
+
 	/// Source data to compare across refreshes. Calendar urgency is left out
 	/// because it moves with the clock; `nextDeadline` handles that.
 	static func fingerprint(_ candidates: [FeedCandidate]) -> Set<FeedCandidate> {
@@ -43,7 +50,7 @@ extension FeedService {
 	) async {
 		let observers = observeDatabase()
 		let polls = sources.compactMap { source in
-			source.pollInterval.map { interval in pollTask(source.category, every: interval) }
+			source.pollInterval.map { interval in pollTask(source, every: interval) }
 		}
 		defer {
 			observers.forEach { $0.cancel() }
@@ -113,11 +120,13 @@ extension FeedService {
 		}
 	}
 
-	private func pollTask(_ category: String, every interval: Duration) -> Task<Void, Never> {
+	private func pollTask(_ source: any FeedSource, every interval: Duration) -> Task<Void, Never> {
 		Task { [weak self] in
 			while true {
 				do { try await Task.sleep(for: interval) } catch { return }
-				await self?.sourcesChanged([category])
+				// Connecting the source later is picked up by the next poll.
+				guard source.isConnected else { continue }
+				await self?.sourcesChanged([source.category])
 			}
 		}
 	}

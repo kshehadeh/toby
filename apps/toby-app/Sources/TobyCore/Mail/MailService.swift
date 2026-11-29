@@ -50,7 +50,9 @@ public struct MailAccount: Sendable, Equatable {
 public struct MailService: Sendable {
 	public static let defaultMailbox = "INBOX"
 	static let bulkHeaders = ["LIST-UNSUBSCRIBE", "LIST-ID", "PRECEDENCE", "AUTO-SUBMITTED", "X-AUTO-RESPONSE-SUPPRESS", "FEEDBACK-ID"]
-	nonisolated(unsafe) static let automatedSender = /(?i)^(?:no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster|notifications?|alerts?|bounce[s]?)[@+._-]/
+	nonisolated(unsafe) static let automatedSender = /(?i)^(?:mailer-daemon|postmaster|notifications?|alerts?|bounce[s]?)[@+._-]/
+	/// `noreply@`, `do-not-reply@`, `testflight_no_reply@`, … anywhere in the address.
+	nonisolated(unsafe) static let noReplySender = /(?i)(?:^|[^a-z])(?:no|do[._-]?not)[._-]?reply/
 
 	let writer: any DatabaseWriter
 	let secrets: any SecretStore
@@ -118,8 +120,11 @@ public struct MailService: Sendable {
 		if (headers["precedence"]?.lowercased() ?? "").firstMatch(of: /\b(bulk|list|junk|auto_reply)\b/) != nil { return true }
 		if let auto = headers["auto-submitted"]?.lowercased(), auto != "no" { return true }
 		if headers["x-auto-response-suppress"] != nil { return true }
-		return fromEmail.firstMatch(of: automatedSender) != nil
+		return isNoReply(fromEmail) || fromEmail.firstMatch(of: automatedSender) != nil
 	}
+
+	/// An address that says it doesn't take replies.
+	static func isNoReply(_ email: String) -> Bool { email.firstMatch(of: noReplySender) != nil }
 
 	static func format(_ addresses: [MIME.Address]) -> String { addresses.map(\.display).joined(separator: ", ") }
 	static func bare(_ addresses: [MIME.Address]) -> [String] { addresses.map { $0.email.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty } }
@@ -129,6 +134,7 @@ public struct MailService: Sendable {
 		var uid: Int
 		var fromAddress: String
 		var fromEmail: String
+		var replyTo: String?
 		var toEmails: [String]
 		var subject: String
 		var date: String
@@ -145,7 +151,7 @@ public struct MailService: Sendable {
 			let envelope = message.envelope
 			let fromEmail = bare(envelope?.from ?? []).first ?? ""
 			return Summary(
-				uid: message.uid, fromAddress: format(envelope?.from ?? []), fromEmail: fromEmail, toEmails: bare(envelope?.to ?? []),
+				uid: message.uid, fromAddress: format(envelope?.from ?? []), fromEmail: fromEmail, replyTo: bare(envelope?.replyTo ?? []).first, toEmails: bare(envelope?.to ?? []),
 				subject: envelope?.subject ?? "", date: iso(envelope?.date), flags: message.flags, bulk: isBulk(message.headers, fromEmail: fromEmail),
 				messageID: threadID(references: nil, inReplyTo: nil, messageID: envelope?.messageID),
 				received: message.internalDate.map(TodoRecurrence.isoString),
@@ -161,7 +167,7 @@ public struct MailService: Sendable {
 	public func unreadSummary(limit: Int = 20, awaitingLimit: Int = 8, awaitingDays: Int = 7, now: Date = Date(), forFeed: Bool = false) async throws -> JSONValue {
 		let account = try requireAccount()
 		let selfSet = Set(account.selfAddresses.map { $0.lowercased() })
-		let (count, unread, awaiting, validity) = try await session(Self.defaultMailbox, account: account) { client in
+		let (count, unread, awaiting, validity, excerpts) = try await session(Self.defaultMailbox, account: account) { client in
 			let count = try await client.unseenCount(Self.defaultMailbox)
 			let unseen = try await client.search("UNSEEN")
 			let messages = try await Self.summaries(client, Array(unseen.suffix(limit)))
@@ -171,18 +177,23 @@ public struct MailService: Sendable {
 				let read = try await client.search("SEEN UNANSWERED SINCE \(since)")
 				awaiting = Array(try await Self.summaries(client, Array(read.suffix(60))).filter { !$0.bulk && !$0.fromEmail.isEmpty && !selfSet.contains($0.fromEmail) }.prefix(awaitingLimit))
 			}
-			return (count, messages, awaiting, await client.uidValidity)
+			let excerpts = forFeed ? try await self.excerpts(messages + awaiting, client) : [:]
+			return (count, messages, awaiting, await client.uidValidity, excerpts)
 		}
 		let correspondents = (try? correspondentAddresses(account.selfAddresses)) ?? []
 		func item(_ m: Summary, unread: Bool) -> JSONValue {
 			var email: [String: JSONValue] = ["unread": .bool(unread), "bulk": .bool(m.bulk), "knownSender": .bool(!m.fromEmail.isEmpty && correspondents.contains(m.fromEmail))]
 			if m.toEmails.contains(where: selfSet.contains) { email["direct"] = true }
 			if !unread { email["awaitingReply"] = true }
+			// Replies go to Reply-To, which can be a person behind a no-reply sender.
+			email["noReply"] = .bool(Self.isNoReply(m.replyTo ?? m.fromEmail))
+			if let replyTo = m.replyTo, replyTo != m.fromEmail { email["replyTo"] = .string(replyTo) }
 			var item: [String: JSONValue] = [
 				"id": .string("\(m.uid):\(Self.defaultMailbox)"), "title": .string(m.subject.isEmpty ? "(no subject)" : m.subject), "subtitle": .string(m.fromAddress),
 				"timestamp": .string(m.date), "urgency": .string(m.flags.contains("\\Flagged") ? "high" : "normal"), "email": .object(email),
 			]
 			if forFeed {
+				if let excerpt = excerpts[m.uid] { item["detail"] = .string(excerpt) }
 				item["identity"] = [
 					"account": .string(account.feedScope), "message": m.messageID.map(JSONValue.string) ?? .null,
 					"received": m.received.map(JSONValue.string) ?? .null, "ancestors": .array(m.ancestors.map(JSONValue.string)),

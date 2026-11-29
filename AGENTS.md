@@ -60,6 +60,9 @@ frameworks only through the `NativeBridge` protocol (`AppNativeBridge` →
 - The Feed imports legacy dashboard JSON once. Decisions, mail thread membership,
   instructions and ranked cards then live in the native database. Older builds
   read the JSON snapshot from before the upgrade.
+- Feed email carries a body excerpt (`Mail/MailExcerpt.swift`, cached in
+  `mail_messages.snippet`). The ranker labels each item `expects: reply|do|know|ignore`,
+  and `FeedActions.resolve` drops replies that don't fit.
 - The Feed has no refresh interval. Sources report changes to
   `FeedService.sourcesChanged` (`Feed/FeedUpdates.swift`): mail and todos through
   database observation, calendar and reminders through `EKEventStoreChanged`, and

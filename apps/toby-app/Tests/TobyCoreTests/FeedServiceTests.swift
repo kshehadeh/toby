@@ -43,12 +43,13 @@ struct FeedPrefilterTests {
 
 	@Test func capsBulkEmailAndPenalizesFeedback() {
 		let now = Date()
-		let bulk = (0 ..< 6).map { candidate("email", "n\($0)", title: "Deal \($0)", subtitle: "Shop <newsletter@shop.com>", timestamp: iso(-60, from: now)) }
+		let bulk = (0 ..< 10).map { candidate("email", "n\($0)", title: "Deal \($0)", subtitle: "Shop <newsletter@shop.com>", timestamp: iso(-60 + Double($0), from: now)) }
 		let person = candidate("email", "p", title: "Lunch?", subtitle: "Ana <ana@x.com>", timestamp: iso(-60, from: now))
 		let key = FeedPrefilter.feedbackKey(category: "email", providerName: "p", title: nil, subtitle: "Ana <ana@x.com>")
 		#expect(key == "email:p:ana@x.com")
 		let kept = FeedPrefilter.prefilter(bulk + [person], now: now, feedback: [key!: 2])
-		#expect(kept.filter { FeedPrefilter.isBulkEmail($0) }.count == 4)
+		// The newest eight get in.
+		#expect(kept.filter { FeedPrefilter.isBulkEmail($0) }.map(\.itemID) == (2 ..< 10).reversed().map { "n\($0)" })
 		let ana = kept.first { $0.itemID == "p" }!
 		#expect(ana.score == 45 + 20 - 30)
 		#expect(ana.signals.last == "the user marked 2 similar items from this source not relevant")

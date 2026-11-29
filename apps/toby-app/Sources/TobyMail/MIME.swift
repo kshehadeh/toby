@@ -209,6 +209,8 @@ public enum MIME {
 	/// Rough HTML → text: drop head/script/style, keep line structure.
 	public static func htmlToText(_ html: String) -> String {
 		var text = html.replacing(/(?is)<(head|script|style)[^>]*>.*?<\/\1>/, with: "")
+		// A partial fetch can end inside a style block.
+		text = text.replacing(/(?is)<(script|style)\b[^>]*>.*$/, with: "")
 		text = text.replacing(/(?i)<br\s*\/?>/, with: "\n")
 		text = text.replacing(/(?i)<\/(p|div|tr|li|h[1-6]|table|blockquote)>/, with: "\n")
 		text = text.replacing(/(?i)<li[^>]*>/, with: "• ")

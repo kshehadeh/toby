@@ -203,6 +203,25 @@ struct FeedTests {
 		#expect(performed == ["todo.add", "snooze", "dismiss"])
 	}
 
+	@Test("an email that isn't waiting for a reply leads with View email")
+	func emailLeadsWithView() throws {
+		func labels(_ email: FeedItem) throws -> [String] {
+			try FeedItemRow(item: email, onViewEmail: {}, onPerform: { _ in }).inspect()
+				.findAll(ViewType.Button.self).compactMap { try? $0.labelView().text().string() }
+		}
+		var feed = feedJSON
+		let reply = try #require(try decodeFeed(feed).items.first { $0.source.category == "email" })
+		let replyLabels = try labels(reply)
+		#expect(try #require(replyLabels.firstIndex(of: "Draft a reply")) < #require(replyLabels.firstIndex(of: "View email")))
+		feed = feed.replacingOccurrences(of: "{ \"id\": \"email.draftReply\", \"label\": \"Draft a reply\", \"kind\": \"chat\", \"prompt\": \"Draft a reply to 42\" },", with: "")
+			.replacingOccurrences(of: "\"label\": \"Add to my todo list\",", with: "\"label\": \"Add to my todo list\", \"todoTitle\": \"Install it\",")
+		let update = try #require(try decodeFeed(feed).items.first { $0.source.category == "email" })
+		#expect(update.performableActions.first?.todoTitle == "Install it")
+		let updateLabels = try labels(update)
+		#expect(try #require(updateLabels.firstIndex(of: "View email")) < #require(updateLabels.firstIndex(of: "Add to my todo list")))
+		#expect(!updateLabels.contains("Draft a reply"))
+	}
+
 	@Test("source line names the connection, then the sender or list")
 	func sourceLine() throws {
 		let feed = try decodeFeed()

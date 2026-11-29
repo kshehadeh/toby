@@ -764,9 +764,10 @@ public actor FollowupService {
 		var out: [JSONValue] = []
 		for source in sources {
 			let cursor = try await writer.read { db in
-				try Row.fetchOne(db, sql: "SELECT last_error, last_success_at, ingested_count FROM observation_cursors WHERE source_id = ?", arguments: [source.id]).map { row -> JSONValue in
+				try Row.fetchOne(db, sql: "SELECT last_error, last_run_at, last_success_at, ingested_count FROM observation_cursors WHERE source_id = ?", arguments: [source.id]).map { row -> JSONValue in
 					var value: [String: JSONValue] = ["ingestedCount": .number(Double((row["ingested_count"] as Int?) ?? 0))]
-					if let error = row["last_error"] as String? { value["lastError"] = .string(error) }
+					if let error = row["last_error"] as String?, !SourceFailure.isSavedOffline(error) { value["lastError"] = .string(error) }
+					if let run = row["last_run_at"] as String? { value["lastRunAt"] = .string(run) }
 					if let success = row["last_success_at"] as String? { value["lastSuccessAt"] = .string(success) }
 					return .object(value)
 				}

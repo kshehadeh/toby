@@ -1,5 +1,4 @@
 import AppKit
-import EventKit
 import Foundation
 import GRDB
 import TobyAI
@@ -244,7 +243,7 @@ final class NativeRuntime {
 		feedScheduler?.cancel()
 		feedScheduler = Task.detached(priority: .utility) { await service.runScheduler(notify: NativeFeedRouter.notify) }
 		if let feedEventStoreObserver { NotificationCenter.default.removeObserver(feedEventStoreObserver) }
-		feedEventStoreObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: nil) { _ in
+		feedEventStoreObserver = NativeEventStoreObserver.observe {
 			Task { await service.sourcesChanged(["calendar", "tasks"]) }
 		}
 		return router

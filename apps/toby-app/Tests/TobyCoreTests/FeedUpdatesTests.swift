@@ -12,6 +12,7 @@ private final class CountingSource: FeedSource, @unchecked Sendable {
 	private var failing = false
 	let category: String
 	var timestamp: Date?
+	var allDay = false
 	let pollInterval: Duration?
 
 	init(_ category: String, titles: [String], pollInterval: Duration? = nil) {
@@ -35,7 +36,7 @@ private final class CountingSource: FeedSource, @unchecked Sendable {
 			return ["items": .array(titles.map { title in
 				var item: [String: JSONValue] = ["id": .string(title), "title": .string(title), "subtitle": "Ana <ana@x.com>"]
 				if let timestamp { item["timestamp"] = .string(TodoRecurrence.isoString(timestamp)) }
-				if category == "calendar" { item["event"] = ["attendeeCount": 3, "notes": "Agenda"] }
+				if category == "calendar" { item["event"] = ["attendeeCount": 3, "notes": "Agenda", "allDay": .bool(allDay)] }
 				return .object(item)
 			})]
 		}
@@ -184,6 +185,48 @@ struct FeedUpdatesTests {
 		clock.advance(2 * 3600)
 		#expect(try await feed.content()["items"]?.arrayValue?.isEmpty == true)
 		#expect(ranks.value == 1)
+	}
+
+	@Test func allDayEventsStayAllDay() async throws {
+		let calendar = CountingSource("calendar", titles: ["Conference"])
+		calendar.allDay = true
+		calendar.timestamp = Calendar.current.startOfDay(for: clock.now)
+		let feed = try feed([calendar])
+		#expect(try await feed.content()["items"]?.arrayValue?.count == 1)
+		clock.advance(3600)
+		#expect(try await feed.content()["items"]?.arrayValue?.count == 1)
+	}
+
+	@Test func changedInstructionsRankAgain() async throws {
+		let mail = CountingSource("email", titles: ["A"])
+		let feed = try feed([mail])
+		_ = try await feed.content()
+		let text = "Put work first"
+		_ = try await feed.storage.updateSettings { state in
+			state["instructions"] = [["id": "i1", "text": .string(text), "enabled": true, "rule": ["status": "guidance", "hash": .string(FeedRules.hash(text))]]]
+		}
+		await feed.sourcesChanged(["email"])
+		_ = try await feed.refresh()
+		#expect(ranks.value == 2)
+		// The same settings and data don't rank a third time.
+		await feed.sourcesChanged(["email"])
+		_ = try await feed.refresh()
+		#expect(ranks.value == 2)
+	}
+
+	@Test func sourcesThatAreNotSetUpAreNotRetried() async throws {
+		final class Unconnected: FeedSource, @unchecked Sendable {
+			var category: String { "chat" }
+			var providerName: String { "slack" }
+			var providerDisplayName: String { "Slack" }
+			var launchURL: String? { nil }
+			var itemActions: Set<String> { [] }
+			func summary(limit _: Int) async throws -> JSONValue { throw SlackError.notConfigured("Slack isn't connected.") }
+			func run(itemAction _: String, itemID _: String) async throws -> String { "" }
+		}
+		let feed = try feed([CountingSource("email", titles: ["A"]), Unconnected()])
+		_ = try await feed.content()
+		#expect(await feed.failedSources.isEmpty)
 	}
 
 	@Test func schedulerFollowsTodoAndMailWrites() async throws {

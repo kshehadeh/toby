@@ -7,6 +7,7 @@ public actor IMAPClient {
 		public var date: Date?
 		public var subject: String
 		public var from: [MIME.Address]
+		public var replyTo: [MIME.Address]
 		public var to: [MIME.Address]
 		public var cc: [MIME.Address]
 		public var inReplyTo: String
@@ -264,7 +265,7 @@ public actor IMAPClient {
 		return Envelope(
 			date: fields[0].text.flatMap(IMAPEncoding.parseDate),
 			subject: fields[1].text.map(MIME.decodeWords) ?? "",
-			from: addresses(fields[2]), to: addresses(fields[5]), cc: addresses(fields[6]),
+			from: addresses(fields[2]), replyTo: addresses(fields[4]), to: addresses(fields[5]), cc: addresses(fields[6]),
 			inReplyTo: fields[8].text ?? "", messageID: fields[9].text ?? "",
 		)
 	}

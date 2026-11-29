@@ -116,6 +116,7 @@ struct FollowupSource: Decodable, Identifiable, Equatable {
 
 struct FollowupSourceCursor: Decodable, Equatable {
 	var lastError: String?
+	var lastRunAt: String?
 	var lastSuccessAt: String?
 	var ingestedCount: Int?
 }

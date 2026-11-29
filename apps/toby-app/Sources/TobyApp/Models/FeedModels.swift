@@ -34,6 +34,8 @@ struct FeedAction: Decodable, Equatable, Identifiable, Sendable {
 	let kind: FeedActionKind
 	var prompt: String?
 	var url: String?
+	/// What "Add to my todo list" will create.
+	var todoTitle: String?
 
 	static let dismissID = "dismiss"
 	static let snoozeID = "snooze"

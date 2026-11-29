@@ -102,9 +102,19 @@ struct FollowupsSettingsView: View {
 						.accessibilityIdentifier("followups-source-\(source.id)")
 
 						if let error = source.cursor?.lastError {
-							Label(error, systemImage: "exclamationmark.triangle")
-								.font(.caption)
-								.foregroundStyle(AppTheme.statusErrorForeground)
+							Label {
+								VStack(alignment: .leading, spacing: 2) {
+									Text(error)
+									if let lastRunAt = source.cursor?.lastRunAt {
+										Text("Last tried \(Self.readableDate(lastRunAt))")
+											.foregroundStyle(.secondary)
+									}
+								}
+							} icon: {
+								Image(systemName: "exclamationmark.triangle")
+							}
+							.font(.caption)
+							.foregroundStyle(AppTheme.statusErrorForeground)
 						} else if let lastSuccessAt = source.cursor?.lastSuccessAt {
 							Text("Last checked \(Self.readableDate(lastSuccessAt)) · \(source.cursor?.ingestedCount ?? 0) total items ingested")
 								.font(.caption)

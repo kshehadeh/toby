@@ -183,8 +183,10 @@ struct FeedItemRow: View {
 	let onPerform: (FeedAction) -> Void
 
 	private var actions: [FeedAction] { item.performableActions }
-	/// Actions shown as buttons; "View email" takes the second spot.
+	/// Actions shown as buttons; "View email" takes the other spot.
 	private var inlineCount: Int { onViewEmail == nil ? 2 : 1 }
+	/// Reading comes first unless the email is waiting for a reply.
+	private var leadsWithViewEmail: Bool { onViewEmail != nil && actions.first?.id != FeedAction.draftReplyID }
 	private var stateActions: [FeedAction] { item.menuStateActions }
 
 	var body: some View {
@@ -252,16 +254,11 @@ struct FeedItemRow: View {
 
 	private var actionBar: some View {
 		HStack(spacing: 8) {
+			if leadsWithViewEmail { viewEmailButton }
 			ForEach(Array(actions.prefix(inlineCount).enumerated()), id: \.element.id) { index, action in
-				actionButton(action, prominent: index == 0)
+				actionButton(action, prominent: index == 0 && !leadsWithViewEmail)
 			}
-			if let onViewEmail {
-				Button("View email", action: onViewEmail)
-					.buttonStyle(.bordered)
-					.controlSize(.small)
-					.disabled(isBusy)
-					.accessibilityIdentifier("feed-view-email-\(item.id)")
-			}
+			if !leadsWithViewEmail { viewEmailButton }
 			if let snooze = item.snoozeAction {
 				Button("Snooze") { onPerform(snooze) }
 					.buttonStyle(.bordered)
@@ -307,11 +304,31 @@ struct FeedItemRow: View {
 	}
 
 	@ViewBuilder
+	private var viewEmailButton: some View {
+		if let onViewEmail {
+			styled(
+				Button("View email", action: onViewEmail)
+					.controlSize(.small)
+					.disabled(isBusy)
+					.accessibilityIdentifier("feed-view-email-\(item.id)"),
+				prominent: leadsWithViewEmail
+			)
+		}
+	}
+
 	private func actionButton(_ action: FeedAction, prominent: Bool) -> some View {
-		let button = Button(action.label) { onPerform(action) }
-			.controlSize(.small)
-			.disabled(isBusy)
-			.accessibilityIdentifier("feed-action-\(action.id)")
+		styled(
+			Button(action.label) { onPerform(action) }
+				.controlSize(.small)
+				.disabled(isBusy)
+				.help(action.todoTitle.map { "Adds “\($0)”" } ?? action.label)
+				.accessibilityIdentifier("feed-action-\(action.id)"),
+			prominent: prominent
+		)
+	}
+
+	@ViewBuilder
+	private func styled(_ button: some View, prominent: Bool) -> some View {
 		if prominent {
 			button.buttonStyle(.borderedProminent)
 		} else {

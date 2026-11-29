@@ -27,6 +27,8 @@ final class FakeIMAPServer: @unchecked Sendable {
 	var commands: [String] = []
 	var uidValidity = 1
 	var disconnectAfterMove = false
+	/// Hang up instead of answering a body fetch.
+	var dropBodyFetch = false
 
 	init(boxes: [String: [Message]], special: [String: String] = [:]) {
 		self.boxes = boxes
@@ -94,6 +96,7 @@ final class FakeIMAPServer: @unchecked Sendable {
 				}
 				return "* SEARCH \(found.map { "\($0.uid)" }.joined(separator: " "))\r\n" + ok
 			case "FETCH":
+				if dropBodyFetch, command.contains("BODY.PEEK[]") { return "" }
 				let wanted = Set(Self.uids(words[2]))
 				return box.filter { wanted.contains($0.uid) }.map { fetch($0, items: command) }.joined() + ok
 			case "STORE":

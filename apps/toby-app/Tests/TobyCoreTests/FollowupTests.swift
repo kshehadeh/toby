@@ -83,6 +83,23 @@ struct FollowupTests {
 		#expect(await ObservationLedger.ingest(source: source, writer: database.writer, now: now).created == 0)
 	}
 
+	@Test func offlineChecksKeepTheLastRealError() async throws {
+		func cursor() async throws -> (error: String?, run: String?) {
+			try await database.writer.read { db in try Row.fetchOne(db, sql: "SELECT last_error, last_run_at FROM observation_cursors").map { ($0["last_error"], $0["last_run_at"]) } ?? (nil, nil) }
+		}
+		let first = Date(timeIntervalSince1970: 1_790_000_000)
+		_ = await ObservationLedger.ingest(source: FailingSource(error: SlackError.api("Slack OAuth refresh failed: invalid_refresh_token")), writer: database.writer, now: first)
+		for error in [URLError(.notConnectedToInternet), MailError.offline] as [any Error] {
+			_ = await ObservationLedger.ingest(source: FailingSource(error: error), writer: database.writer, now: first.addingTimeInterval(1800))
+			#expect(try await cursor().error == "Slack OAuth refresh failed: invalid_refresh_token")
+			#expect(try await cursor().run == TodoRecurrence.isoString(first))
+		}
+		_ = await ObservationLedger.ingest(source: FailingSource(error: URLError(.timedOut)), writer: database.writer, now: first)
+		#expect(try await cursor().error?.contains("Error Domain") == false)
+		#expect(SourceFailure.isSavedOffline("The operation couldn’t be completed. Network is down"))
+		#expect(!SourceFailure.isSavedOffline("Slack OAuth refresh failed: invalid_refresh_token"))
+	}
+
 	@Test func enrichmentEmbedsLinksAndExtractsEntities() async throws {
 		try await database.writer.write { db in
 			try ObservationLedger.ingest(db, source: "plugin:email", raw: Self.email("m1", from: "dana@x.com", to: "me@y.com", at: TodoRecurrence.isoString(Date()), title: "Deck", excerpt: "the deck draft", thread: "a"), emails: [], handles: [])
@@ -221,4 +238,13 @@ struct FollowupTests {
 		#expect(result.selfHandles == ["UME"])
 		#expect(fake.calls("search.messages").count == 3)
 	}
+}
+
+private struct FailingSource: ObservationSource {
+	let error: any Error
+	var id: String { "plugin:slack" }
+	var displayName: String { "Slack" }
+	var defaultEnabled: Bool { true }
+	var evidenceOnly: Bool { false }
+	func collect(since _: String, limit _: Int) async throws -> ActivityResult { throw error }
 }

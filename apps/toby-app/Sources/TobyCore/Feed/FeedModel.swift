@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import TobyAI
+import TobyMail
 
 /// A Feed candidate (port of `feed/types.ts` `FeedCandidate`).
 public struct FeedCandidate: Sendable, Hashable {
@@ -72,13 +73,13 @@ public enum FeedActions {
 
 	public static let order = ["email.draftReply", "email.archive", "email.markRead", "calendar.prep", "task.complete", "task.help", "todo.add", "chat.draftReply", "news.discuss", "open", "snooze", "notRelevant", "dismiss"]
 	public static let specs: [String: Spec] = [
-		"email.draftReply": Spec(label: "Draft a reply", kind: "chat", hint: "the email asks the user something or expects a response"),
-		"email.archive": Spec(label: "Archive", kind: "tool", hint: "informational mail the user can file away"),
+		"email.draftReply": Spec(label: "Draft a reply", kind: "chat", hint: "a person is waiting for the user's answer; never for automated or announcement mail"),
+		"email.archive": Spec(label: "Archive", kind: "tool", hint: "mail the user can file away without doing anything"),
 		"email.markRead": Spec(label: "Mark read", kind: "tool", hint: "FYI mail that needs no action"),
 		"calendar.prep": Spec(label: "Prep for this meeting", kind: "chat", hint: "a meeting worth preparing for (external people, agenda, decisions)"),
 		"task.complete": Spec(label: "Mark complete", kind: "tool", hint: "a task that looks quick or may already be done"),
 		"task.help": Spec(label: "Help me with this", kind: "chat", hint: "a task that needs thinking, research, or writing"),
-		"todo.add": Spec(label: "Add to my todo list", kind: "tool", hint: "the item implies follow-up work the user should track"),
+		"todo.add": Spec(label: "Add to my todo list", kind: "tool", hint: "the item points to something the user may want to do later (install, pay, book, read, decide)"),
 		"chat.draftReply": Spec(label: "Draft a reply", kind: "chat", hint: "someone asked the user a question or is waiting on them in chat"),
 		"news.discuss": Spec(label: "Tell me more", kind: "chat", hint: "a story worth a short briefing"),
 		"open": Spec(label: "Open", kind: "open", hint: "view the original item"),
@@ -94,8 +95,8 @@ public enum FeedActions {
 		"tasks": ["task.help", "task.complete"], "todos": ["task.help", "task.complete"],
 		"chat": ["chat.draftReply", "todo.add"], "news": ["news.discuss"],
 	]
-	static let alwaysOffered: [String: [String]] = ["tasks": ["task.complete"], "todos": ["task.complete"]]
-	static let defaultPrimary = ["email": "email.draftReply", "calendar": "calendar.prep", "tasks": "task.help", "todos": "task.help", "chat": "chat.draftReply", "news": "news.discuss"]
+	static let alwaysOffered: [String: [String]] = ["email": ["todo.add"], "tasks": ["task.complete"], "todos": ["task.complete"]]
+	static let defaultPrimary = ["calendar": "calendar.prep", "tasks": "task.help", "todos": "task.help", "chat": "chat.draftReply", "news": "news.discuss"]
 
 	public static func isSupported(_ id: String, _ candidate: FeedCandidate) -> Bool {
 		if id == "task.complete", candidate.category == "todos" { return true }
@@ -104,7 +105,7 @@ public enum FeedActions {
 	}
 
 	public static func allowedIDs(_ candidate: FeedCandidate) -> [String] {
-		(allowed[candidate.category] ?? []).filter { isSupported($0, candidate) }
+		(allowed[candidate.category] ?? []).filter { isSupported($0, candidate) && !($0 == "email.draftReply" && FeedPrefilter.isNoReply(candidate)) }
 	}
 
 	static func chatPrompt(_ id: String, _ c: FeedCandidate) -> String? {
@@ -113,7 +114,8 @@ public enum FeedActions {
 		let subtitleParen = c.subtitle.map { " (\($0)" + ")" } ?? ""
 		switch id {
 		case "email.draftReply":
-			return "Draft a reply to the email \"\(c.title)\"\(subtitleFrom) \(ref). Read the full message first, then write a reply in my voice and save it as a draft. Do not send it — show me the draft so I can review it."
+			let replyTo = c.email?["replyTo"]?.stringValue.map { " Address it to \($0) (the message's Reply-To)." } ?? ""
+			return "Draft a reply to the email \"\(c.title)\"\(subtitleFrom) \(ref).\(replyTo) Read the full message first, then write a reply in my voice and save it as a draft. Do not send it — show me the draft so I can review it."
 		case "calendar.prep":
 			let at = c.timestamp.map(FeedText.localTimestamp) ?? ""
 			return "Help me prepare for \"\(c.title)\"\(at.isEmpty ? "" : " on \(at)") \(ref). Look at the attendees, any related recent email, and my notes, then give me a short prep brief: purpose, what I need to know, and questions or decisions to raise."
@@ -147,18 +149,37 @@ public enum FeedActions {
 		return .object(action)
 	}
 
+	/// Whether replying fits an email, given what the ranker says it expects.
+	static func repliesFit(_ c: FeedCandidate, expects: String?) -> Bool {
+		switch expects {
+		case "reply": true
+		case "know": false
+		default: !FeedPrefilter.isBulkEmail(c)
+		}
+	}
+
 	/// The model's chosen ids → concrete actions (plus open/snooze/notRelevant/dismiss).
-	public static func resolve(_ c: FeedCandidate, chosen: [String]) -> [JSONValue] {
-		let allowedIDs = Set(allowedIDs(c))
+	/// `expects` is what the item wants from the user: `reply`, `do`, or `know`.
+	public static func resolve(_ c: FeedCandidate, chosen: [String], expects: String? = nil, todoTitle: String? = nil) -> [JSONValue] {
+		var allowedIDs = Set(allowedIDs(c))
+		var primary = defaultPrimary[c.category]
+		if c.category == "email" {
+			if !repliesFit(c, expects: expects) { allowedIDs.remove("email.draftReply") }
+			primary = expects == "do" ? "todo.add" : "email.draftReply"
+		}
 		var ids: [String] = []
 		for raw in chosen {
 			let id = raw.trimmingCharacters(in: .whitespaces)
 			if allowedIDs.contains(id), !ids.contains(id) { ids.append(id) }
 		}
-		if ids.isEmpty, let primary = defaultPrimary[c.category] { ids.append(primary) }
+		if ids.isEmpty, let primary, allowedIDs.contains(primary) { ids.append(primary) }
 		for id in alwaysOffered[c.category] ?? [] where allowedIDs.contains(id) && !ids.contains(id) { ids.append(id) }
 		ids += ["open", "snooze", "notRelevant", "dismiss"]
-		return ids.compactMap { build($0, c) }
+		return ids.compactMap { id in
+			guard let action = build(id, c), id == "todo.add", let todoTitle, case var .object(fields) = action else { return build(id, c) }
+			fields["todoTitle"] = .string(todoTitle)
+			return .object(fields)
+		}
 	}
 }
 
@@ -198,8 +219,8 @@ public enum FeedPrefilter {
 	static let day: Double = 86400
 	/// How long after it starts an event stays in the Feed.
 	static let calendarGrace: Double = 30 * minute
-	static let maxBulkEmails = 4
-	nonisolated(unsafe) static let bulkSender = /(?i)(no-?reply|do-?not-?reply|newsletter|notifications?@|notify@|mailer|marketing|digest|updates?@|news@|info@|hello@|team@|support@)/
+	static let maxBulkEmails = 8
+	nonisolated(unsafe) static let bulkSender = /(?i)((?:^|[^a-z])(?:no|do[._-]?not)[._-]?reply|newsletter|notifications?@|notify@|mailer|marketing|digest|updates?@|news@|info@|hello@|team@|support@)/
 	nonisolated(unsafe) static let holdTitle = /(?i)^\s*(?:\[?(?:hold|tentative|placeholder)\]?(?:\s*[:\-–—].*|\s+.*)?|blocked|block(?:\s*[:\-–—].*)?|busy|focus(?:\s+(?:time|block))?|deep\s+work|heads[\s-]?down(?:\s+time)?|do\s+not\s+(?:book|schedule)|dnb|no\s+meetings|ooo|out\s+of\s+(?:the\s+)?office|lunch|commute|travel(?:\s+time)?|personal|private|(?:take\s+a\s+)?break|gym|workout|\(untitled\)|untitled)\s*$/
 
 	static func dayDiff(_ from: String, _ to: String) -> Int {
@@ -221,13 +242,19 @@ public enum FeedPrefilter {
 		return c.subtitle.map { $0.firstMatch(of: bulkSender) != nil } ?? false
 	}
 
+	/// Replies to this email go nowhere.
+	public static func isNoReply(_ c: FeedCandidate) -> Bool {
+		c.email?["noReply"]?.boolValue ?? MailService.isNoReply(MIME.bareAddress(c.subtitle ?? ""))
+	}
+
 	static func scoreCalendar(_ c: FeedCandidate, now: Date) -> (Double, [String])? {
 		if isCalendarHold(c) { return nil }
 		guard let start = c.timestamp.flatMap(TodoRecurrence.parseISO) else { return (10, []) }
+		let days = dayDiff(FeedText.localDateKey(now), FeedText.localDateKey(start))
+		// An all-day event starts at midnight, so the grace period doesn't apply.
+		if c.event?["allDay"] == true { return days == 0 ? (10, ["all-day event today"]) : nil }
 		let delta = start.timeIntervalSince(now)
 		if delta < -calendarGrace || delta > 3 * day { return nil }
-		let days = dayDiff(FeedText.localDateKey(now), FeedText.localDateKey(start))
-		if c.event?["allDay"] == true { return days == 0 ? (10, ["all-day event today"]) : nil }
 		var signals: [String] = []
 		var score: Double
 		if delta <= 0 { signals.append("in progress"); score = 60 }
@@ -263,6 +290,7 @@ public enum FeedPrefilter {
 		let bulk = isBulkEmail(c)
 		var score: Double
 		if bulk { signals.append("mailing list or automated sender"); score = 5 } else { signals.append("personal email from a person"); score = 45 }
+		if isNoReply(c) { signals.append("sender doesn't accept replies") }
 		if c.urgency == "high" { signals.append("flagged"); score += bulk ? 50 : 30 }
 		let awaiting = c.email?["awaitingReply"] == true
 		if awaiting { signals.append("read but not replied to"); score += 15 }
@@ -362,7 +390,12 @@ public enum FeedPrefilter {
 			}
 			scored.append(c)
 		}
-		scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.id < $1.id }
+		// Equal scores: newest email first, so old newsletters don't crowd out new mail.
+		scored.sort {
+			if $0.score != $1.score { return $0.score > $1.score }
+			if $0.category == "email", $1.category == "email", $0.timestamp != $1.timestamp { return ($0.timestamp ?? "") > ($1.timestamp ?? "") }
+			return $0.id < $1.id
+		}
 		var perCategory: [String: Int] = [:]
 		var bulk = 0
 		var out: [FeedCandidate] = []
@@ -384,7 +417,7 @@ public enum FeedPrefilter {
 		var text = extra.map { "\($0)\n" }.joined()
 		for c in candidates.sorted(by: { $0.id < $1.id }) {
 			let facts = [c.event, c.email, c.task].map { $0.map { $0.isNull ? "" : $0.jsonString() } ?? "" }
-			text += "\(c.cardID ?? c.id)|\(c.id)|\(c.title)|\(c.timestamp ?? "")|\(c.dueDate ?? "")|\(c.urgency ?? "")|\(facts.joined(separator: "|"))\n"
+			text += "\(c.cardID ?? c.id)|\(c.id)|\(c.title)|\(c.timestamp ?? "")|\(c.dueDate ?? "")|\(c.urgency ?? "")|\(c.category == "email" ? c.detail ?? "" : "")|\(facts.joined(separator: "|"))\n"
 		}
 		return String(FeedText.sha(text).prefix(32))
 	}
